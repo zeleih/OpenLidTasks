@@ -2,7 +2,25 @@
 
 免费、完整源码的 macOS 合盖任务应用，采用 MIT 许可证。基础代码来自 [Stimulate](https://github.com/azoghby/stimulate/tree/67dc19e359e874a6a7dca0c1d84ae994a413df02)。本地版本增加中文任务窗口、合盖锁屏、下载和视频导出监测、电视播放和背包保护。合盖锁屏和读取合盖状态的做法参考了 MIT 项目 [LidAwake](https://github.com/Vladimir-Podgornyi/LidAwake)。锁屏使用 macOS 私有的 SACLockScreenImmediate 接口，其兼容性可能随系统更新而变化。
 
-## 使用
+## 自动模式（推荐）
+
+在菜单栏点 OpenLidTasks 图标，选“开启自动模式：AI 运行时合盖不休眠…”，输入一次管理员密码。之后不用再点任何东西：
+
+- 只要 Codex（ChatGPT 应用）、Claude 或 Antigravity 在运行任务，Mac 就保持唤醒，可以随时合盖。判断依据是这些应用自己向系统申请的“不要闲置休眠”（`pmset -g assertions` 里能看到）。命令行工具不会申请，要用 `caffeinate -i 命令` 来运行，例如 `caffeinate -i codex`。
+- AI 停止约 2 分钟后恢复正常休眠，合着盖的 Mac 随即睡下。
+- 电量低于 20%（用电池时）、系统过热，或连续保持唤醒 8 小时后，也会允许休眠；8 小时的计时在开盖或 AI 空闲后重新开始。
+- 合盖时自动锁屏。为此 OpenLidTasks 会在登录时自动启动，只待在菜单栏。
+- 菜单栏显示 `AUTO` 表示正在保持唤醒。想让 Mac 现在就能睡，点“这次允许休眠”，下次开盖后自动模式恢复。取消勾选“自动模式”可以关掉（不需要密码）；“卸载自动模式服务…”会彻底移除。
+- 用 `/Applications/OpenLidTasks.app/Contents/MacOS/OpenLidTasks --busy` 可以查看此刻被识别为“在运行”的应用。
+
+注意：
+
+- **Claude 桌面应用只要开着，就一直在申请“不要休眠”**，所以 Claude 开着时合盖不会睡，直到电量低于 20% 或满 8 小时。放进包里前，退出 Claude 或点“这次允许休眠”。Codex 只在任务运行时申请。
+- AI 在运行时，苹果菜单里的“睡眠”也不起作用（系统休眠整体被禁用）。
+- 自动模式靠一个一直以 root 运行的后台服务（`/Library/LaunchDaemons/local.openlidtasks.auto.plist`，运行的是下面说的辅助程序）。它崩溃时 launchd 会在约 10 秒内重启它，重启后会先清理自己留下的设置。手动开始的合盖会话优先：会话期间后台服务不做任何改动。
+- 关掉自动模式和“这次允许休眠”是通过 `/Users/Shared/OpenLidTasks/` 里的开关文件实现的。这些开关只能让 Mac 更容易睡，不能阻止它睡。
+
+## 手动使用
 
 打开 OpenLidTasks.app，选择任务和时限，再点“开始”。macOS 使用系统授权窗口确认本次电源设置变更，每次开始都要输入一次管理员密码。看到“合盖运行已生效”后再合盖。关掉控制窗口会保留菜单栏应用，通过菜单栏可以重新打开。新会话默认 2 小时。
 
@@ -44,7 +62,7 @@
 
 这防的是“另一个以你身份运行的程序，把即将以 root 运行的文件换掉”。它防不了应用本身被整个替换成假的：假应用可以自己弹出密码窗口。这和任何会索要密码的程序面临的风险相同。
 
-卸载时删除应用，并执行 `sudo rm /Library/PrivilegedHelperTools/local.openlidtasks.helper`。
+卸载时先在菜单里点“卸载自动模式服务…”（开启过自动模式的话），再删除应用，并执行 `sudo rm /Library/PrivilegedHelperTools/local.openlidtasks.helper`。登录时启动项在 `~/Library/LaunchAgents/local.openlidtasks.app.plist`，卸载自动模式服务时会一并删除。
 
 会话期间使用临时的看护进程，定期检查时限、电池、热状态和应用心跳。运行时不修改网络配置，不安装后台登录项，不添加免密 sudo 规则。只应同时启用一个合盖工具。断网、手机离开或手机自行停用热点仍可能中断在线任务。
 

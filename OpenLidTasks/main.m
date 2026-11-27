@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <signal.h>
 #import <sys/stat.h>
@@ -10,6 +11,7 @@
 #import <time.h>
 #import <sys/wait.h>
 #import <sys/sysctl.h>
+#import <libproc.h>
 #import <spawn.h>
 
 extern char **environ;
@@ -39,6 +41,19 @@ static NSString *const HelperDir = @"/Library/PrivilegedHelperTools";
 static NSString *const HelperName = @"local.openlidtasks.helper";
 static NSString *const HelperPath = @"/Library/PrivilegedHelperTools/local.openlidtasks.helper";
 static char *const minimalEnvironment[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", NULL};
+// Automatic mode: a launchd service (root) that keeps the Mac awake whenever an AI app asks the
+// system not to idle-sleep, so the lid can be closed at any time without starting a session.
+static NSString *const AutoLabel = @"local.openlidtasks.auto";
+static NSString *const AutoPlistPath = @"/Library/LaunchDaemons/local.openlidtasks.auto.plist";
+static NSString *const AutoStatusPath = @"/var/run/local.openlidtasks.session/auto.json";
+// Switches the app (running as the user) sets for the service without a password. They can only
+// ever make the Mac sleep more, never less, so anyone being able to create them is harmless.
+static NSString *const SharedDir = @"/Users/Shared/OpenLidTasks";
+static NSString *const AutoOffPath = @"/Users/Shared/OpenLidTasks/auto-off";
+static NSString *const AutoPausePath = @"/Users/Shared/OpenLidTasks/sleep-this-time";
+static const double AutoGrace = 120;            // keep awake this long after the last AI request
+static const double AutoMaxKeep = 8 * 3600;     // then allow sleep until the lid is opened again
+static const double AutoPauseExpiry = 12 * 3600;
 static volatile sig_atomic_t interrupted = 0;
 static void onSignal(int value) { interrupted = value; }
 
@@ -583,6 +598,156 @@ static int recoverLeftover(void) {
     }
     return 0;
 }
+// ---- Automatic mode ----
+
+// The apps whose own "do not idle-sleep" requests mean an AI task is running, matched by where
+// the requesting executable lives (which covers each app's helper processes too). caffeinate is
+// the way to include command-line tools: `caffeinate -i codex …`.
+static NSString *watchedAppForPath(NSString *path) {
+    NSDictionary<NSString *, NSString *> *apps = @{@"/Applications/ChatGPT.app/": @"Codex", @"/Applications/Codex.app/": @"Codex",
+        @"/Applications/Claude.app/": @"Claude", @"/Applications/Antigravity.app/": @"Antigravity"};
+    for (NSString *prefix in apps) if ([path hasPrefix:prefix]) return apps[prefix];
+    if ([path isEqualToString:@"/usr/bin/caffeinate"]) return @"caffeinate";
+    return nil;
+}
+static BOOL assertionKeepsAwake(id type) {
+    return [type isKindOfClass:NSString.class] && [@[@"PreventUserIdleSystemSleep", @"NoIdleSleepAssertion", @"PreventSystemSleep"] containsObject:type];
+}
+// Names of the watched apps that currently ask the system not to sleep.
+static NSArray<NSString *> *busyApps(void) {
+    CFDictionaryRef raw = NULL;
+    if (IOPMCopyAssertionsByProcess(&raw) != kIOReturnSuccess || !raw) return @[];
+    NSDictionary *byProcess = CFBridgingRelease(raw);
+    NSMutableOrderedSet<NSString *> *names = [NSMutableOrderedSet orderedSet];
+    for (NSNumber *pid in byProcess) {
+        BOOL keeps = NO;
+        for (NSDictionary *assertion in byProcess[pid]) {
+            if ([assertion isKindOfClass:NSDictionary.class] && assertionKeepsAwake(assertion[@"AssertType"])) keeps = YES;
+        }
+        char path[PROC_PIDPATHINFO_MAXSIZE];
+        if (!keeps || ![pid isKindOfClass:NSNumber.class] || proc_pidpath(pid.intValue, path, sizeof path) <= 0) continue;
+        NSString *app = watchedAppForPath([NSString stringWithUTF8String:path] ?: @"");
+        if (app) [names addObject:app];
+    }
+    return names.array;
+}
+// A switch file the app set. maxAge (seconds, by its modification time) makes an old one expire.
+static BOOL sharedSwitchOn(NSString *path, double maxAge) {
+    struct stat info;
+    if (lstat(path.fileSystemRepresentation, &info) != 0) return NO;
+    return maxAge <= 0 || NSDate.date.timeIntervalSince1970 - info.st_mtimespec.tv_sec < maxAge;
+}
+// Why the service must let the Mac sleep although an AI app is busy, or nil.
+static NSString *autoBlocker(BOOL off, BOOL paused, BatteryState battery, NSProcessInfoThermalState heat, BOOL capped) {
+    if (off) return @"自动模式已关闭";
+    if (paused) return @"已允许这次休眠，开盖后恢复自动模式";
+    if (battery == BatteryLow) return @"电量低于 20%，允许休眠";
+    if (shouldStopForHeat(NO, heat)) return @"系统过热，允许休眠";
+    if (capped) return @"已连续保持唤醒 8 小时，允许休眠，开盖后重新计时";
+    return nil;
+}
+static void writeAutoStatus(BOOL keeping, NSArray<NSString *> *busy, NSString *note, NSString *helper) {
+    NSDictionary *status = @{@"keeping":@(keeping), @"busy":busy ?: @[], @"note":note ?: @"", @"updated":@(continuousNow()),
+        @"pid":@(getpid()), @"helper":helper ?: @""};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:status options:0 error:NULL];
+    [data writeToFile:AutoStatusPath options:NSDataWritingAtomic error:NULL];
+}
+// Takes the session lock for one change and returns its descriptor (close it to release), or -1
+// while a manual session holds it. Never call sessionLockHeld() while holding it.
+static int lockForChange(void) { return acquireWriteLockAt(LockPath.fileSystemRepresentation, 1); }
+// The service run by launchd (KeepAlive: launchd restarts it if it ever dies, and on the next
+// start it cleans up what it left). A manual session from the app always takes precedence: while
+// one holds the session lock, the service does not touch anything.
+static int autoDaemon(void) {
+    signal(SIGTERM, onSignal); signal(SIGINT, onSignal); signal(SIGHUP, onSignal);
+    if (!prepareStateDir()) return 3;
+    NSString *helper = fileSHA256(HelperPath);  // lets the app tell when this service is outdated
+    BOOL owning = NO, capped = NO, wasClosed = NO;
+    double lastBusy = 0, keepingSince = 0;
+    int unknownBattery = 0;
+    while (!interrupted) {
+        @autoreleasepool {
+            double now = continuousNow();
+            NSArray<NSString *> *busy = busyApps();
+            if (busy.count) lastBusy = now;
+            BOOL wanted = lastBusy > 0 && now - lastBusy < AutoGrace;
+            BOOL closed = lidClosed();
+            if (wasClosed && !closed) capped = NO;  // opening the lid starts a new allowance
+            wasClosed = closed;
+            if (!wanted) capped = NO;
+            BatteryState battery = batteryState(20);
+            unknownBattery = battery == BatteryUnknown ? unknownBattery + 1 : 0;
+            if (unknownBattery >= 3) battery = BatteryLow;  // unreadable for three rounds: be careful
+            NSString *blocker = autoBlocker(sharedSwitchOn(AutoOffPath, 0), sharedSwitchOn(AutoPausePath, AutoPauseExpiry),
+                                            battery, NSProcessInfo.processInfo.thermalState, capped);
+            NSString *note = blocker;
+            if (sessionLockHeld()) { owning = NO; note = @"手动合盖会话进行中"; }
+            else {
+                BOOL keep = wanted && !blocker;
+                SleepFlag flag = sleepFlag();
+                BOOL change = keep ? !(owning && flag == SleepFlagOn) : (owning || (markerExists() && flag != SleepFlagOff));
+                int fd = change ? lockForChange() : -1;
+                if (fd >= 0) {
+                    if (keep) {
+                        if (flag == SleepFlagOn && !owning && !markerExists()) note = @"另一个工具已禁用系统休眠";
+                        else if (writeMarker(@"auto") && (flag == SleepFlagOn || setDisabled(YES))) { if (!owning) keepingSince = now; owning = YES; }
+                    } else {
+                        // Our own flag, or one a crashed session of ours left behind: restore it.
+                        if (restoreSleep(3, 1)) { removeMarker(); owning = NO; }
+                    }
+                    close(fd);
+                } else if (!change && !keep && markerExists() && flag == SleepFlagOff && (fd = lockForChange()) >= 0) {
+                    removeMarker(); close(fd);  // a stale marker: the flag is already off
+                }
+                if (owning && now - keepingSince > AutoMaxKeep) capped = YES;  // allows sleep from the next round
+            }
+            writeAutoStatus(owning, busy, note, helper);
+        }
+        for (int tick = 0; tick < 10 && !interrupted; tick++) usleep(500000);
+    }
+    // Stopped by launchd (switched off, removed, updated) or by shutdown: leave sleep as it was.
+    if (owning) {
+        int fd = acquireWriteLockAt(LockPath.fileSystemRepresentation, 20);
+        if (restoreSleep(5, 1)) removeMarker();
+        if (fd >= 0) close(fd);
+    }
+    writeAutoStatus(NO, @[], @"自动模式服务已停止", helper);
+    return 0;
+}
+static NSString *autoPlistContents(void) {
+    NSDictionary *plist = @{@"Label":AutoLabel, @"ProgramArguments":@[HelperPath, @"--daemon"],
+        @"RunAtLoad":@YES, @"KeepAlive":@YES, @"ThrottleInterval":@10, @"ProcessType":@"Background",
+        @"StandardOutPath":@"/dev/null", @"StandardErrorPath":@"/dev/null"};
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:plist format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+// Root: (re)install the launchd service and start it. The service runs the installed helper,
+// which only root can replace.
+static int installAuto(void) {
+    NSData *data = [autoPlistContents() dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *temporary = [AutoPlistPath stringByAppendingString:@".new"];
+    unlink(temporary.fileSystemRepresentation);
+    int fd = open(temporary.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) { fprintf(stderr, "无法写入自动模式服务配置。\n"); return 8; }
+    BOOL ok = data && write(fd, data.bytes, data.length) == (ssize_t)data.length && fchown(fd, 0, 0) == 0 && fchmod(fd, 0644) == 0 && fsync(fd) == 0;
+    close(fd);
+    if (!ok || rename(temporary.fileSystemRepresentation, AutoPlistPath.fileSystemRepresentation) != 0) {
+        unlink(temporary.fileSystemRepresentation); fprintf(stderr, "无法写入自动模式服务配置。\n"); return 8;
+    }
+    int status = 0;
+    runWithTimeout(@"/bin/launchctl", @[@"bootout", [@"system/" stringByAppendingString:AutoLabel]], &status, 20);  // an older copy, if any
+    NSString *output = runWithTimeout(@"/bin/launchctl", @[@"bootstrap", @"system", AutoPlistPath], &status, 20);
+    if (status != 0) { fprintf(stderr, "无法启动自动模式服务：%s\n", output.UTF8String); return 8; }
+    return 0;
+}
+// Root: stop the service (it restores sleep as it exits) and remove it.
+static int removeAuto(void) {
+    int status = 0;
+    runWithTimeout(@"/bin/launchctl", @[@"bootout", [@"system/" stringByAppendingString:AutoLabel]], &status, 30);
+    unlink(AutoPlistPath.fileSystemRepresentation);
+    return 0;
+}
+
 // Every root entry point starts here: fully root (so processes of the user cannot signal it),
 // predictable file modes, default child handling and a fixed environment.
 static BOOL enterRootMode(void) {
@@ -617,6 +782,12 @@ static NSDictionary *runAsAdministrator(NSString *command) { return runAppleScri
 @property NSMenuItem *detail;
 @property NSMenuItem *stopItem;
 @property NSMenuItem *recoverItem;
+@property NSMenuItem *autoItem;
+@property NSMenuItem *pauseItem;
+@property NSMenuItem *removeAutoItem;
+@property BOOL startedAtLogin;
+@property NSDictionary *autoReportCache;   // the automatic-mode service's last report, nil if none
+@property BOOL pauseSawLidClosed;
 @property NSTimer *timer;
 @property NSString *token;
 @property NSString *heartbeat;
@@ -684,6 +855,13 @@ static NSDictionary *runAsAdministrator(NSString *command) { return runAppleScri
     self.recoverItem=[[NSMenuItem alloc] initWithTitle:@"恢复正常休眠…" action:@selector(recoverFromMenu:) keyEquivalent:@""];
     self.recoverItem.target=self; self.recoverItem.hidden=YES; [self.menu addItem:self.recoverItem];
     [self.menu addItem:NSMenuItem.separatorItem];
+    self.autoItem=[self.menu addItemWithTitle:@"自动模式：AI 运行时合盖不休眠" action:@selector(toggleAuto:) keyEquivalent:@""];
+    self.autoItem.target=self;
+    self.pauseItem=[self.menu addItemWithTitle:@"这次允许休眠（开盖后恢复自动模式）" action:@selector(pauseAuto:) keyEquivalent:@""];
+    self.pauseItem.target=self; self.pauseItem.hidden=YES;
+    self.removeAutoItem=[self.menu addItemWithTitle:@"卸载自动模式服务…" action:@selector(removeAutoService:) keyEquivalent:@""];
+    self.removeAutoItem.target=self; self.removeAutoItem.hidden=YES;
+    [self.menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *controls=[self.menu addItemWithTitle:@"打开控制窗口…" action:@selector(showControls:) keyEquivalent:@""];
     controls.target=self;
     NSMenuItem *quit=[self.menu addItemWithTitle:@"退出" action:@selector(quit:) keyEquivalent:@"q"]; quit.target=self;
@@ -692,7 +870,108 @@ static NSDictionary *runAsAdministrator(NSString *command) { return runAppleScri
     self.timer=[NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
     [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
     [self tick:nil];  // also starts the first leftover check
-    [self showControls:nil];
+    if (!self.startedAtLogin) [self showControls:nil];
+}
+
+// ---- Automatic mode (app side) ----
+// The service's last report, or nil when it is not installed or has not reported for 30 s.
+- (NSDictionary *)autoReport {
+    NSData *data=[NSData dataWithContentsOfFile:AutoStatusPath];
+    NSDictionary *report=data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    if (![report isKindOfClass:NSDictionary.class] || continuousNow()-[report[@"updated"] doubleValue]>30) return nil;
+    return report;
+}
+- (BOOL)autoInstalled { struct stat info; return lstat(AutoPlistPath.fileSystemRepresentation,&info)==0; }
+- (BOOL)autoOff { return sharedSwitchOn(AutoOffPath,0); }
+- (BOOL)autoKeeping { return [self.autoReportCache[@"keeping"] boolValue]; }
+- (BOOL)autoOutdated {
+    NSString *running=self.autoReportCache[@"helper"], *expected=@HELPER_SHA256;
+    return self.autoReportCache && expected.length==64 && running.length && ![running isEqualToString:expected];
+}
+- (BOOL)setSwitch:(NSString *)path on:(BOOL)on {
+    if (!on) return unlink(path.fileSystemRepresentation)==0 || errno==ENOENT;
+    [[NSFileManager defaultManager] createDirectoryAtPath:SharedDir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0755} error:NULL];
+    return [@"" writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:NULL];
+}
+// Starts the app at login (in the menu bar, without the window), so the screen gets locked when
+// the lid closes. A per-user launch agent; no password needed.
+- (NSString *)loginAgentPath { return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/LaunchAgents/local.openlidtasks.app.plist"]; }
+- (void)setLoginItem:(BOOL)on {
+    if (!on) { [[NSFileManager defaultManager] removeItemAtPath:[self loginAgentPath] error:NULL]; return; }
+    NSDictionary *agent=@{@"Label":@"local.openlidtasks.app", @"ProgramArguments":@[NSBundle.mainBundle.executablePath ?: @"/Applications/OpenLidTasks.app/Contents/MacOS/OpenLidTasks", @"--at-login"],
+        @"RunAtLoad":@YES, @"LimitLoadToSessionType":@"Aqua", @"ProcessType":@"Interactive"};
+    [[NSFileManager defaultManager] createDirectoryAtPath:[self loginAgentPath].stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:NULL];
+    [agent writeToURL:[NSURL fileURLWithPath:[self loginAgentPath]] error:NULL];
+}
+- (void)toggleAuto:(id)sender {
+    if (self.presenting>0) { NSBeep(); return; }
+    if (!self.autoInstalled || !self.autoReportCache || self.autoOutdated) { [self installAutoService]; return; }
+    [self setSwitch:AutoOffPath on:!self.autoOff];
+    if (self.autoOff) [self setSwitch:AutoPausePath on:NO];
+    [self tick:nil];
+}
+- (void)installAutoService {
+    BOOL first=!self.autoInstalled;
+    if (first) {
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert=[NSAlert new]; alert.messageText=@"开启自动模式";
+        alert.informativeText=@"开启后，只要 Codex、Claude 或 Antigravity 在运行任务（它们会向系统申请“不要休眠”），Mac 就保持唤醒，你可以随时合盖，不用再点“开始”。AI 停止约 2 分钟后恢复正常休眠。电量低于 20%、系统过热或连续 8 小时后也会恢复休眠。\n\n"
+            @"需要输入一次管理员密码，安装一个一直运行的后台服务；以后不用再输。OpenLidTasks 会在登录时自动启动，用来在合盖时锁屏。\n\n"
+            @"注意：Claude 桌面应用打开期间会一直申请“不要休眠”，所以 Claude 开着时合盖不会睡。想让 Mac 睡，可以在菜单里点“这次允许休眠”，或者退出 Claude。AI 运行时，菜单里的“睡眠”也不起作用。";
+        [alert addButtonWithTitle:@"开启"]; [alert addButtonWithTitle:@"取消"];
+        self.presenting++; NSModalResponse answer=[alert runModal]; self.presenting--;
+        if (answer!=NSAlertFirstButtonReturn) return;
+    }
+    NSString *setup=[self helperSetup];
+    if (!setup) return;
+    NSDictionary *error=runAsAdministrator([self helperCommand:@"--install-auto" setup:setup]);
+    if (error) { if ([error[NSAppleScriptErrorNumber] integerValue]!=-128) [self showError:error[NSAppleScriptErrorMessage] ?: @"无法安装自动模式服务。"]; return; }
+    [self setSwitch:AutoOffPath on:NO]; [self setSwitch:AutoPausePath on:NO];
+    [self setLoginItem:YES];
+    self.lastReason=@"自动模式已开启";
+    [self tick:nil];
+}
+- (void)removeAutoService:(id)sender {
+    if (self.presenting>0) { NSBeep(); return; }
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *alert=[NSAlert new]; alert.messageText=@"卸载自动模式服务";
+    alert.informativeText=@"后台服务会先恢复正常休眠再退出。需要输入一次管理员密码。只想暂时关掉的话，取消勾选菜单里的“自动模式”即可，不需要卸载。";
+    [alert addButtonWithTitle:@"卸载"]; [alert addButtonWithTitle:@"取消"];
+    self.presenting++; NSModalResponse answer=[alert runModal]; self.presenting--;
+    if (answer!=NSAlertFirstButtonReturn) return;
+    NSString *setup=[self helperSetup];
+    if (!setup) return;
+    NSDictionary *error=runAsAdministrator([self helperCommand:@"--remove-auto" setup:setup]);
+    if (error) { if ([error[NSAppleScriptErrorNumber] integerValue]!=-128) [self showError:error[NSAppleScriptErrorMessage] ?: @"无法卸载自动模式服务。"]; return; }
+    [self setLoginItem:NO]; [self setSwitch:AutoOffPath on:NO]; [self setSwitch:AutoPausePath on:NO];
+    self.lastReason=@"自动模式服务已卸载"; self.nextLeftoverCheck=0;
+    [self tick:nil];
+}
+- (void)pauseAuto:(id)sender { [self setSwitch:AutoPausePath on:YES]; self.pauseSawLidClosed=NO; self.lastReason=@"已允许这次休眠，开盖后恢复自动模式"; [self tick:nil]; }
+// Locks the screen when the lid closes. SACLockScreenImmediate is private and its return value is
+// undocumented, so success is checked through the session's lock state. Retry a few times while
+// still unlocked; once the screen was seen locked, stop for this lid close (the user may unlock on
+// an external display). A failure never ends anything: that would put the Mac to sleep.
+- (void)lockForClosedLid:(BOOL)closed now:(NSTimeInterval)now {
+    if (!closed) { self.wasClosed=NO; return; }
+    if (!self.wasClosed) { self.lockAttempts=0; self.nextLockAttempt=0; }
+    self.wasClosed=YES;
+    if (self.lockAttempts>=5 || now<self.nextLockAttempt || !lockFunction()) return;
+    if (screenLocked()) { self.lockAttempts=5; return; }
+    int lockResult=lockFunction()();
+    if (lockResult!=0) NSLog(@"OpenLidTasks: SACLockScreenImmediate returned %d", lockResult);
+    self.lockAttempts++; self.nextLockAttempt=now+3;
+}
+// Runs every second while no manual session is active.
+- (void)tickAuto:(NSTimeInterval)now {
+    self.autoReportCache=self.autoInstalled ? [self autoReport] : nil;
+    BOOL closed=lidClosed();
+    if (self.autoKeeping) [self lockForClosedLid:closed now:now]; else self.wasClosed=closed;
+    // "这次允许休眠" lasts until the lid is opened again after having been closed.
+    if (sharedSwitchOn(AutoPausePath,AutoPauseExpiry)) {
+        if (closed) self.pauseSawLidClosed=YES;
+        else if (self.pauseSawLidClosed) { [self setSwitch:AutoPausePath on:NO]; self.pauseSawLidClosed=NO; }
+    }
 }
 - (void)showControls:(id)sender {
     if (!self.window) {
@@ -796,7 +1075,10 @@ static NSDictionary *runAsAdministrator(NSString *command) { return runAppleScri
     if (![fileSHA256(bundled) isEqualToString:expected]) {
         [self showError:@"应用包里的后台辅助程序缺失，或与本应用不匹配（可能被修改过）。请重新构建并安装 OpenLidTasks。"]; return nil;
     }
-    return helperInstallScript(bundled, HelperDir, HelperName, expected, YES);
+    NSString *install=helperInstallScript(bundled, HelperDir, HelperName, expected, YES);
+    // A running automatic-mode service still runs the old helper: restart it on the new one.
+    if (self.autoInstalled) install=[install stringByAppendingFormat:@"; /bin/launchctl kickstart -k system/%@ >/dev/null 2>&1 || true", AutoLabel];
+    return install;
 }
 - (NSString *)helperCommand:(NSString *)arguments setup:(NSString *)setup {
     return [NSString stringWithFormat:@"%@%@ %@", setup.length ? [setup stringByAppendingString:@"; "] : @"", shellQuote(HelperPath), arguments];
@@ -931,6 +1213,9 @@ static NSDictionary *runAsAdministrator(NSString *command) { return runAppleScri
 - (void)checkLeftover {
     NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
     if (self.token || self.authorizing || self.leftoverChecking || now<self.nextLeftoverCheck) return;
+    // A running automatic-mode service owns the setting whenever no session is active: it keeps
+    // our flag on for a busy AI app and clears whatever an ended session left behind by itself.
+    if (self.autoReportCache) { if (self.leftover) { self.leftover=NO; self.leftoverUnknown=NO; } return; }
     self.nextLeftoverCheck=now+5; self.leftoverChecking=YES;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
         // Cheap file checks first; pmset only runs when our marker exists.
@@ -1052,26 +1337,9 @@ static NSDictionary *runAsAdministrator(NSString *command) { return runAppleScri
             if (self.mode==MovieTask && !self.player) [self startMovie];
             BOOL closed=lidClosed();
             BOOL movieRouted=self.mode==MovieTask && (externalScreen()!=nil || self.player.externalPlaybackActive);
-            if (closed && !movieRouted) {
-                if (!self.wasClosed) {
-                    // Movie mode needs a picture on an external display; with the lid closed and nothing routed, end it.
-                    if (self.mode==MovieTask) { self.endReason=@"合盖后没有外接屏幕或 AirPlay 输出"; [self stop:nil]; return; }
-                    self.lockAttempts=0; self.nextLockAttempt=0;
-                }
-                // SACLockScreenImmediate is private and its return value is undocumented, so success is
-                // checked through the session's lock state. Retry a few times while still unlocked; once
-                // the screen was seen locked, stop for this lid close (the user may unlock on an
-                // external display). A failure never ends the session: that would put the Mac to sleep.
-                if (self.lockAttempts<5 && now>=self.nextLockAttempt) {
-                    if (screenLocked()) self.lockAttempts=5;
-                    else {
-                        int lockResult=lockFunction()();
-                        if (lockResult!=0) NSLog(@"OpenLidTasks: SACLockScreenImmediate returned %d", lockResult);
-                        self.lockAttempts++; self.nextLockAttempt=now+3;
-                    }
-                }
-            }
-            self.wasClosed=closed && !movieRouted;
+            // Movie mode needs a picture on an external display; with the lid closed and nothing routed, end it.
+            if (closed && !movieRouted && !self.wasClosed && self.mode==MovieTask) { self.endReason=@"合盖后没有外接屏幕或 AirPlay 输出"; [self stop:nil]; return; }
+            [self lockForClosedLid:closed && !movieRouted now:now];
             if (self.mode==MovieTask && self.player.currentItem.status==AVPlayerItemStatusFailed) { self.endReason=@"无法播放该视频"; [self stop:nil]; return; }
             if (self.mode==DownloadTask && self.downloadWatch.ended) { self.endReason=@"下载已完成或已取消"; self.endExpected=YES; [self stop:nil]; return; }
             if (self.mode==ExportTask) [self scanWriter];
@@ -1102,6 +1370,7 @@ static NSDictionary *runAsAdministrator(NSString *command) { return runAppleScri
         if (working) self.stopRequestedAt=now;
         if (now-self.stopRequestedAt>15) [self watchdogLost:@"看护进程 15 秒内没有回应"];
     }
+    if (!self.token) [self tickAuto:now];
     [self checkLeftover];
     [self refresh];
 }
@@ -1116,8 +1385,32 @@ static NSDictionary *runAsAdministrator(NSString *command) { return runAppleScri
     BOOL ending=self.stopping || self.handoverSince>0;
     self.headline.title=warn ? (self.leftoverUnknown ? @"无法确认系统休眠状态" : @"系统休眠仍被禁用") : ending ? @"正在结束…" : self.active ? @"合盖运行已生效" : self.authorizing ? @"等待系统授权…" : self.token ? @"正在确认会话状态…" : @"未开启合盖任务";
     self.detail.title=warn ? @"点“恢复正常休眠…”，输入一次管理员密码即可恢复。" : (self.lastReason ?: @"选择任务模式和最长运行时间。");
+    // Without a manual session, the automatic mode decides what the Mac does with the lid closed.
+    NSDictionary *report=self.token || self.authorizing ? nil : self.autoReportCache;
+    BOOL installed=self.autoInstalled, off=self.autoOff, keeping=report && self.autoKeeping;
+    if (!warn && !self.token && !self.authorizing && installed) {
+        NSArray *busy=[report[@"busy"] isKindOfClass:NSArray.class] ? report[@"busy"] : @[];
+        NSString *note=[report[@"note"] isKindOfClass:NSString.class] ? report[@"note"] : @"";
+        if (keeping) {
+            self.headline.title=@"自动模式：保持唤醒，可以随时合盖";
+            self.detail.title=busy.count ? [NSString stringWithFormat:@"%@ 正在运行", [busy componentsJoinedByString:@"、"]] : @"AI 刚停止，约 2 分钟后恢复正常休眠";
+        } else if (report) {
+            self.headline.title=off ? @"自动模式已关闭" : @"自动模式：待命";
+            self.detail.title=note.length ? note : off ? @"合盖会正常睡眠。勾选“自动模式”可重新开启。" : @"没有 AI 在运行，合盖会正常睡眠";
+        } else {
+            self.headline.title=@"自动模式服务没有响应";
+            self.detail.title=@"点菜单里的“自动模式”可以重新安装服务";
+        }
+    }
+    self.autoItem.title=!installed ? @"开启自动模式：AI 运行时合盖不休眠…"
+        : !report && !self.token ? @"自动模式（服务没有响应，点此重新安装…）"
+        : self.autoOutdated ? @"自动模式（服务需要更新，点此更新…）" : @"自动模式：AI 运行时合盖不休眠";
+    self.autoItem.state=installed && !off && (report || self.token) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.autoItem.enabled=!self.token && !self.authorizing;
+    self.pauseItem.hidden=!keeping;
+    self.removeAutoItem.hidden=!installed || self.token;
     self.recoverItem.hidden=!warn;
-    self.item.button.title=warn ? @" 休眠被禁用" : self.active ? @" ON" : @"";
+    self.item.button.title=warn ? @" 休眠被禁用" : self.active ? @" ON" : keeping ? @" AUTO" : @"";
     self.item.button.toolTip=[NSString stringWithFormat:@"OpenLidTasks: %@",self.headline.title];
     BOOL busy=self.token!=nil || self.authorizing || self.stopping;
     self.modePicker.enabled=!busy; self.durationPicker.enabled=!busy;
@@ -1298,10 +1591,33 @@ static BOOL recoverySelfTest(void) {
     sanitizeEnvironment();
     if (getenv("SHELLOPTS") || getenv("PS4") || getenv("BASH_ENV") || strcmp(getenv("PATH") ?: "","/usr/bin:/bin:/usr/sbin:/sbin")!=0) { puts("FAIL: environment"); return NO; }
     if (!helperSelfTest()) return NO;
+    // Automatic mode: which requests count, when sleep is allowed anyway, and the launchd service definition.
+    BOOL autoOK=[watchedAppForPath(@"/Applications/ChatGPT.app/Contents/MacOS/ChatGPT") isEqualToString:@"Codex"] &&
+        [watchedAppForPath(@"/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper") isEqualToString:@"Claude"] &&
+        [watchedAppForPath(@"/Applications/Antigravity.app/Contents/MacOS/Electron") isEqualToString:@"Antigravity"] &&
+        [watchedAppForPath(@"/usr/bin/caffeinate") isEqualToString:@"caffeinate"] &&
+        !watchedAppForPath(@"/System/Library/CoreServices/powerd.bundle/powerd") && !watchedAppForPath(@"/Applications/ClaudeX.app/x") &&
+        !watchedAppForPath(@"/Applications/OpenLidTasks.app/Contents/MacOS/OpenLidTasks") &&
+        assertionKeepsAwake(@"PreventUserIdleSystemSleep") && assertionKeepsAwake(@"NoIdleSleepAssertion") && assertionKeepsAwake(@"PreventSystemSleep") &&
+        !assertionKeepsAwake(@"PreventUserIdleDisplaySleep") && !assertionKeepsAwake(@"UserIsActive") && !assertionKeepsAwake(nil) &&
+        !autoBlocker(NO,NO,BatteryOK,NSProcessInfoThermalStateFair,NO) && autoBlocker(YES,NO,BatteryOK,NSProcessInfoThermalStateNominal,NO) &&
+        autoBlocker(NO,YES,BatteryOK,NSProcessInfoThermalStateNominal,NO) && autoBlocker(NO,NO,BatteryLow,NSProcessInfoThermalStateNominal,NO) &&
+        autoBlocker(NO,NO,BatteryOK,NSProcessInfoThermalStateSerious,NO) && autoBlocker(NO,NO,BatteryOK,NSProcessInfoThermalStateNominal,YES) &&
+        !autoBlocker(NO,NO,BatteryUnknown,NSProcessInfoThermalStateNominal,NO) && [busyApps() isKindOfClass:NSArray.class];
+    NSDictionary *service=[NSPropertyListSerialization propertyListWithData:[autoPlistContents() dataUsingEncoding:NSUTF8StringEncoding] options:0 format:NULL error:NULL];
+    autoOK=autoOK && [service[@"Label"] isEqual:AutoLabel] && [service[@"ProgramArguments"] isEqual:(@[HelperPath,@"--daemon"])] &&
+        [service[@"KeepAlive"] isEqual:@YES] && [service[@"RunAtLoad"] isEqual:@YES];
+    NSString *switchFile=[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    autoOK=autoOK && !sharedSwitchOn(switchFile,0) && [@"" writeToFile:switchFile atomically:NO encoding:NSUTF8StringEncoding error:NULL] &&
+        sharedSwitchOn(switchFile,0) && sharedSwitchOn(switchFile,60);
+    struct timeval old[2]={{time(NULL)-7200,0},{time(NULL)-7200,0}};
+    autoOK=autoOK && utimes(switchFile.fileSystemRepresentation,old)==0 && !sharedSwitchOn(switchFile,3600) && sharedSwitchOn(switchFile,0);
+    unlink(switchFile.fileSystemRepresentation);
+    if (!autoOK) { puts("FAIL: automatic mode"); return NO; }
     // Hardened-runtime compatibility: AppleScript (without administrator rights) and the private lock function.
     if (runAppleScript(@"/usr/bin/true",NO)) { puts("FAIL: AppleScript do shell script"); return NO; }
     if (!lockFunction()) { puts("FAIL: SACLockScreenImmediate not found"); return NO; }
-    puts("PASS: run() output/leak/timeout, sleep clocks, unknown pmset reads, heartbeat clock, guardian decisions, session lock (fcntl/flock), environment, helper install and verification, AppleScript.");
+    puts("PASS: run() output/leak/timeout, sleep clocks, unknown pmset reads, heartbeat clock, guardian decisions, session lock (fcntl/flock), environment, helper install and verification, automatic mode, AppleScript.");
     return YES;
 }
 
@@ -1309,7 +1625,7 @@ int main(int argc,const char *argv[]) {
     @autoreleasepool {
         NSArray<NSString *> *args=NSProcessInfo.processInfo.arguments;
         NSString *command=argc>1 ? args[1] : @"";
-        if ([@[@"--launch-watch",@"--watch",@"--guard",@"--recover"] containsObject:command]) {
+        if ([@[@"--launch-watch",@"--watch",@"--guard",@"--recover",@"--daemon",@"--install-auto",@"--remove-auto"] containsObject:command]) {
             if (!enterRootMode()) { fprintf(stderr,"需要管理员权限。\n"); return 2; }
         } else sanitizeEnvironment();
         if (argc==7 && [command isEqualToString:@"--launch-watch"]) {
@@ -1344,6 +1660,15 @@ int main(int argc,const char *argv[]) {
         if ([command isEqualToString:@"--watch"]) return watchdog(args);
         if (argc==2 && [command isEqualToString:@"--recover"]) return recoverLeftover();
         if (argc==5 && [command isEqualToString:@"--guard"]) return guardian(args);
+        if (argc==2 && [command isEqualToString:@"--daemon"]) return autoDaemon();
+        if (argc==2 && [command isEqualToString:@"--install-auto"]) return installAuto();
+        if (argc==2 && [command isEqualToString:@"--remove-auto"]) return removeAuto();
+        if (argc==2 && [command isEqualToString:@"--busy"]) {
+            // Diagnostic, read-only: which watched apps ask the system not to sleep right now.
+            NSArray<NSString *> *busy=busyApps();
+            puts(busy.count ? [busy componentsJoinedByString:@", "].UTF8String : "(none)");
+            return 0;
+        }
         if (argc==3 && [command isEqualToString:@"--inspect-writer"]) {
             WriterState state=writersForURL([NSURL fileURLWithPath:args[2]]);
             puts(state==HasWriter ? "writer" : state==NoWriter ? "no-writer" : "unknown");
@@ -1357,14 +1682,15 @@ int main(int argc,const char *argv[]) {
             return 0;
         }
         // A malformed helper command must never fall through to starting the app (possibly as root).
-        if ([command hasPrefix:@"--"] || geteuid()==0) { fprintf(stderr,"OpenLidTasks: 无法识别的参数。\n"); return 64; }
+        BOOL atLogin=argc==2 && [command isEqualToString:@"--at-login"];  // started by the login item: stay in the menu bar
+        if (([command hasPrefix:@"--"] && !atLogin) || geteuid()==0) { fprintf(stderr,"OpenLidTasks: 无法识别的参数。\n"); return 64; }
 #ifdef OLT_HELPER
         fprintf(stderr,"OpenLidTasks 后台辅助程序，由 OpenLidTasks.app 调用。\n");
         return 64;
 #else
         NSApplication *app=NSApplication.sharedApplication;
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        AppDelegate *delegate=[AppDelegate new]; app.delegate=delegate; [app run];
+        AppDelegate *delegate=[AppDelegate new]; delegate.startedAtLogin=atLogin; app.delegate=delegate; [app run];
 #endif
     }
     return 0;
